@@ -69,9 +69,9 @@ Frames are `resources/cat/dark_cat_0..4.png` and `light_cat_0..4.png` (32×32 PN
   CPU Usage: 35%
   GPU Usage: 65% (5488/8188 MB)
   Memory: 11.5/15.5 GB
-  Disk: 67%
+  Disk I/O: 67%
   ```
-  Label ` XX%` (CPU) beside the cat. GPU is queried asynchronously (non-blocking) every 2s: NVIDIA via `nvidia-smi` (usage + VRAM, aggregated across GPUs), AMD via `/sys/class/drm/card*/device/gpu_busy_percent` (usage only, no VRAM), Intel → `N/A`. Memory via `/proc/meminfo`, disk via `statvfs("/")`.
+  Label ` XX%` (CPU) beside the cat. GPU is queried asynchronously (non-blocking) every 2s: NVIDIA via `nvidia-smi` (usage + VRAM, aggregated across GPUs), AMD via `/sys/class/drm/card*/device/gpu_busy_percent` (usage only, no VRAM), Intel → `N/A`. Memory via `/proc/meminfo`, disk I/O via `/proc/diskstats` (`io_ticks` delta / elapsed time for the root device, same idea as `iostat` `%util`).
 
 ## Troubleshooting
 

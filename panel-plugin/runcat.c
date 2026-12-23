@@ -3,7 +3,8 @@
 #include <gtk/gtk.h>
 #include <xfconf/xfconf.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
-#include <sys/statvfs.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <inttypes.h>
 
 #define TOTAL_FRAMES 5
@@ -28,7 +29,10 @@ typedef struct {
     guint64 gpu_mem_total;
     gdouble mem_total_mb;
     gdouble mem_avail_mb;
-    gint disk_pct;
+    gint disk_io_pct;
+    gboolean disk_io_initialized;
+    guint64 prev_disk_io_ms;
+    gint64 prev_disk_time_us;
     guint anim_timeout_id;
     guint cpu_timeout_id;
     guint stats_timeout_id;
@@ -387,33 +391,118 @@ static void runcat_update_memory(RunCatPlugin *rc) {
     rc->mem_avail_mb = avail_kb / 1024.0;
 }
 
+static gchar *runcat_root_device_name(void) {
+    FILE *f = fopen("/proc/self/mountinfo", "r");
+    if (!f) return NULL;
+    char line[2048];
+    gchar *name = NULL;
+    while (fgets(line, sizeof(line), f)) {
+        gchar *saveptr = NULL;
+        gint idx = 0;
+        gchar *mount_point = NULL;
+        gchar *source = NULL;
+        gboolean after_sep = FALSE;
+        gchar *tok = strtok_r(line, " ", &saveptr);
+        while (tok) {
+            idx++;
+            if (idx <= 5) {
+                if (idx == 5) mount_point = tok;
+            } else if (!after_sep) {
+                if (strcmp(tok, "-") == 0)
+                    after_sep = TRUE;
+            } else if (!source) {
+                // first token after "-" is fstype, second is source
+                tok = strtok_r(NULL, " ", &saveptr);
+                if (tok) source = tok;
+                break;
+            }
+            tok = strtok_r(NULL, " ", &saveptr);
+        }
+        if (!mount_point || strcmp(mount_point, "/") != 0 || !source)
+            continue;
+        if (g_str_has_prefix(source, "/dev/"))
+            name = g_path_get_basename(source);
+        break;
+    }
+    fclose(f);
+    return name;
+}
+
+static gboolean runcat_read_disk_io_ms(RunCatPlugin *rc, guint64 *io_ms) {
+    (void)rc;
+    struct stat st;
+    gboolean have_dev = FALSE;
+    guint dev_major = 0, dev_minor = 0;
+    if (stat("/", &st) == 0) {
+        dev_major = major(st.st_dev);
+        dev_minor = minor(st.st_dev);
+        have_dev = TRUE;
+    }
+    gchar *root_name = runcat_root_device_name();
+
+    FILE *f = fopen("/proc/diskstats", "r");
+    if (!f) {
+        g_free(root_name);
+        return FALSE;
+    }
+    char line[512];
+    gboolean found = FALSE;
+    while (fgets(line, sizeof(line), f)) {
+        guint dmaj, dmin;
+        gchar name[64];
+        unsigned long long reads, rmerge, rsect, rms, writes, wmerge, wsect, wms, inprogress, ioms;
+        int n = sscanf(line, "%u %u %63s %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+                       &dmaj, &dmin, name, &reads, &rmerge, &rsect, &rms,
+                       &writes, &wmerge, &wsect, &wms, &inprogress, &ioms);
+        if (n < 13) continue;
+        if ((have_dev && dmaj == dev_major && dmin == dev_minor) ||
+            (root_name && strcmp(name, root_name) == 0)) {
+            *io_ms = ioms;
+            found = TRUE;
+            break;
+        }
+    }
+    fclose(f);
+    g_free(root_name);
+    return found;
+}
+
 static void runcat_update_disk(RunCatPlugin *rc) {
-    struct statvfs buf;
-    if (statvfs("/", &buf) != 0) { rc->disk_pct = 0; return; }
-    if (buf.f_blocks == 0) { rc->disk_pct = 0; return; }
-    guint64 total = buf.f_blocks;
-    guint64 free = buf.f_bavail;
-    gint pct = (gint)((total - free) * 100.0 / total);
-    if (pct < 0) pct = 0;
-    if (pct > 100) pct = 100;
-    rc->disk_pct = pct;
+    guint64 io_ms = 0;
+    gint64 now = g_get_monotonic_time();
+    if (!runcat_read_disk_io_ms(rc, &io_ms)) {
+        rc->disk_io_pct = 0;
+        rc->disk_io_initialized = FALSE;
+        return;
+    }
+    if (rc->disk_io_initialized && now > rc->prev_disk_time_us) {
+        guint64 elapsed_ms = (guint64)((now - rc->prev_disk_time_us) / 1000);
+        guint64 delta = io_ms >= rc->prev_disk_io_ms ? io_ms - rc->prev_disk_io_ms : 0;
+        gint pct = elapsed_ms > 0 ? (gint)(delta * 100 / elapsed_ms) : 0;
+        if (pct < 0) pct = 0;
+        if (pct > 100) pct = 100;
+        rc->disk_io_pct = pct;
+    }
+    rc->prev_disk_io_ms = io_ms;
+    rc->prev_disk_time_us = now;
+    rc->disk_io_initialized = TRUE;
 }
 
 static void runcat_update_tooltip(RunCatPlugin *rc) {
     if (!rc->ebox) return;
     gchar *tip;
     if (rc->gpu_usage >= 0 && rc->gpu_mem_total > 0)
-        tip = g_strdup_printf("CPU Usage: %d%%\nGPU Usage: %d%% (%" G_GUINT64_FORMAT "/%" G_GUINT64_FORMAT " MB)\nMemory: %.1f/%.1f GB\nDisk: %d%%",
+        tip = g_strdup_printf("CPU Usage: %d%%\nGPU Usage: %d%% (%" G_GUINT64_FORMAT "/%" G_GUINT64_FORMAT " MB)\nMemory: %.1f/%.1f GB\nDisk I/O: %d%%",
                               rc->cpu_usage, rc->gpu_usage, rc->gpu_mem_used, rc->gpu_mem_total,
-                              (rc->mem_total_mb - rc->mem_avail_mb) / 1024.0, rc->mem_total_mb / 1024.0, rc->disk_pct);
+                              (rc->mem_total_mb - rc->mem_avail_mb) / 1024.0, rc->mem_total_mb / 1024.0, rc->disk_io_pct);
     else if (rc->gpu_usage >= 0)
-        tip = g_strdup_printf("CPU Usage: %d%%\nGPU Usage: %d%%\nMemory: %.1f/%.1f GB\nDisk: %d%%",
+        tip = g_strdup_printf("CPU Usage: %d%%\nGPU Usage: %d%%\nMemory: %.1f/%.1f GB\nDisk I/O: %d%%",
                               rc->cpu_usage, rc->gpu_usage,
-                              (rc->mem_total_mb - rc->mem_avail_mb) / 1024.0, rc->mem_total_mb / 1024.0, rc->disk_pct);
+                              (rc->mem_total_mb - rc->mem_avail_mb) / 1024.0, rc->mem_total_mb / 1024.0, rc->disk_io_pct);
     else
-        tip = g_strdup_printf("CPU Usage: %d%%\nGPU Usage: N/A\nMemory: %.1f/%.1f GB\nDisk: %d%%",
+        tip = g_strdup_printf("CPU Usage: %d%%\nGPU Usage: N/A\nMemory: %.1f/%.1f GB\nDisk I/O: %d%%",
                               rc->cpu_usage, (rc->mem_total_mb - rc->mem_avail_mb) / 1024.0,
-                              rc->mem_total_mb / 1024.0, rc->disk_pct);
+                              rc->mem_total_mb / 1024.0, rc->disk_io_pct);
     gtk_widget_set_tooltip_text(rc->ebox, tip);
     g_free(tip);
 }
@@ -499,7 +588,8 @@ static void runcat_construct(XfcePanelPlugin *plugin) {
     rc->gpu_mem_total = 0;
     rc->mem_total_mb = 0;
     rc->mem_avail_mb = 0;
-    rc->disk_pct = 0;
+    rc->disk_io_pct = 0;
+    rc->disk_io_initialized = FALSE;
     rc->is_dark = FALSE;
     rc->cached_size = -1;
     rc->last_delay = -1;
