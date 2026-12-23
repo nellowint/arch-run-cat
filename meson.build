@@ -7,10 +7,13 @@ project('arch-run-cat', 'c',
 
 gtk = dependency('gtk+-3.0', version: '>=3.24')
 libxfce4panel = dependency('libxfce4panel-2.0', version: '>=4.18')
-libxfce4util = dependency('libxfce4util-1.0')
 libxfconf = dependency('libxfconf-0')
 gdk_pixbuf = dependency('gdk-pixbuf-2.0')
 
-add_project_arguments('-DDATADIR="@0@"'.format(get_option('prefix') / get_option('datadir')), language: 'c')
+add_project_arguments(
+  '-DDATADIR="@0@"'.format(get_option('prefix') / get_option('datadir')),
+  '-DPACKAGE_VERSION="@0@"'.format(meson.project_version()),
+  language: 'c'
+)
 
 subdir('panel-plugin')

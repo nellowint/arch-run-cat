@@ -13,7 +13,7 @@ Native XFCE panel plugin animates an adorable cat (5 frames × 2 themes) directl
 ## Requirements
 
 - Arch Linux + XFCE (`xfce4-panel >=4.18`)
-- `gtk3`, `libxfconf`, `gdk-pixbuf2`, `cairo`
+- `gtk3`, `xfconf`, `gdk-pixbuf2`
 - Build: `base-devel`, `meson`, `pkgconf`
 
 ## Install (AUR — recommended)
@@ -48,7 +48,7 @@ No `Command` or `Period` configuration needed (handled internally via `g_timeout
 
 ## Theme
 
-Auto-detected from XFCE: `xfconf-query -c xsettings -p /Net/ThemeName` (`*dark*` → `dark_cat`, otherwise `light_cat`). The plugin also watches `xfconf` for live theme changes.
+Auto-detected from XFCE: `xfconf-query -c xsettings -p /Net/ThemeName` (`*dark*` → `dark_cat`, otherwise `light_cat`). The plugin also reacts to live theme changes via `GtkSettings` `notify::gtk-theme-name` and the periodic xfconf theme check.
 
 Force a theme if needed:
 
@@ -63,7 +63,7 @@ Frames are `resources/cat/dark_cat_0..4.png` and `light_cat_0..4.png` (32×32 PN
 
 - **CPU**: reads `/proc/stat` delta (`Idle = idle+iowait`, `NonIdle = user+nice+system+irq+softirq+steal`) every 1s, `CPU% = (totald-idled)*100/totald` clamped 0–100.
 - **Animation**: `g_timeout_add(50-100ms)` drives `GtkImage` with scaled `GdkPixbuf` (16-48px bilinear). Delay is CPU-proportional: `CPU<20→100ms` (10 FPS), `20-40→90ms`, `40-60→80ms`, `60-80→70ms`, `80-90→60ms`, `>=90→50ms` (20 FPS).
-- **Resources**: `DATADIR=/usr/share/arch-run-cat/cat` (meson `prefix/datadir`), fallback `XDG_DATA_HOME` and `GtkSettings` for theme. No `frame.state` needed.
+- **Resources**: `DATADIR=/usr/share/arch-run-cat/cat` (meson `prefix/datadir`), fallback `XDG_DATA_HOME`, `GtkSettings` for theme and relative `resources/cat` for dev.
 - **Tooltip**: multi-line on hover:
   ```
   CPU Usage: 35%
@@ -71,7 +71,7 @@ Frames are `resources/cat/dark_cat_0..4.png` and `light_cat_0..4.png` (32×32 PN
   Memory: 11.5/15.5 GB
   Disk: 67%
   ```
-  Label ` XX%` (CPU) beside the cat. GPU auto-detects vendor: NVIDIA via `nvidia-smi` (usage + VRAM), AMD via `/sys/class/drm/card*/device/gpu_busy_percent` (usage only, no VRAM), Intel → `N/A`. Memory via `/proc/meminfo`, disk via `statvfs("/")` — polled every 2s.
+  Label ` XX%` (CPU) beside the cat. GPU is queried asynchronously (non-blocking) every 2s: NVIDIA via `nvidia-smi` (usage + VRAM, aggregated across GPUs), AMD via `/sys/class/drm/card*/device/gpu_busy_percent` (usage only, no VRAM), Intel → `N/A`. Memory via `/proc/meminfo`, disk via `statvfs("/")`.
 
 ## Troubleshooting
 

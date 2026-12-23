@@ -2,7 +2,7 @@ plugin_name = 'runcat'
 
 shared_module(plugin_name,
   'runcat.c',
-  dependencies: [gtk, libxfce4panel, libxfce4util, libxfconf, gdk_pixbuf],
+  dependencies: [gtk, libxfce4panel, libxfconf, gdk_pixbuf],
   install: true,
   install_dir: get_option('libdir') / 'xfce4' / 'panel' / 'plugins',
   name_prefix: 'lib'

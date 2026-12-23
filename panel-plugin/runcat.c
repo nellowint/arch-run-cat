@@ -4,6 +4,7 @@
 #include <xfconf/xfconf.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <sys/statvfs.h>
+#include <inttypes.h>
 
 #define TOTAL_FRAMES 5
 
@@ -33,7 +34,14 @@ typedef struct {
     guint stats_timeout_id;
     guint64 prev_idle;
     guint64 prev_total;
-    gchar *resource_path;
+    gint ref_count;
+    gboolean freed;
+    GtkSettings *settings;
+    gulong settings_handler_id;
+    XfconfChannel *channel;
+    gboolean xfconf_ready;
+    gboolean gpu_query_pending;
+    GCancellable *gpu_cancel;
 } RunCatPlugin;
 
 static void runcat_free(XfcePanelPlugin *plugin, gpointer data);
@@ -45,17 +53,40 @@ static void runcat_load_frames(RunCatPlugin *rc);
 static void runcat_update_theme(RunCatPlugin *rc);
 static gint runcat_get_cpu_delay(RunCatPlugin *rc);
 
+static RunCatPlugin *runcat_ref(RunCatPlugin *rc) {
+    g_atomic_int_inc(&rc->ref_count);
+    return rc;
+}
+
+static void runcat_unref(RunCatPlugin *rc) {
+    if (!g_atomic_int_dec_and_test(&rc->ref_count))
+        return;
+    for (int i = 0; i < TOTAL_FRAMES; i++) {
+        if (rc->frames_dark[i]) g_object_unref(rc->frames_dark[i]);
+        if (rc->frames_light[i]) g_object_unref(rc->frames_light[i]);
+        if (rc->cache_dark[i]) g_object_unref(rc->cache_dark[i]);
+        if (rc->cache_light[i]) g_object_unref(rc->cache_light[i]);
+    }
+    g_free(rc);
+}
+
 static gint runcat_get_cpu_delay(RunCatPlugin *rc) {
-    if (rc->cpu_usage < 10) return 100;   // 10 FPS
-    if (rc->cpu_usage < 20) return 100;
-    if (rc->cpu_usage < 30) return 90;
+    if (rc->cpu_usage < 20) return 100;   // 10 FPS
     if (rc->cpu_usage < 40) return 90;
-    if (rc->cpu_usage < 50) return 80;
     if (rc->cpu_usage < 60) return 80;
-    if (rc->cpu_usage < 70) return 70;
     if (rc->cpu_usage < 80) return 70;
     if (rc->cpu_usage < 90) return 60;
     return 50;                             // 20 FPS
+}
+
+static gint runcat_target_size(RunCatPlugin *rc, gint size) {
+    gint icon_size = xfce_panel_plugin_get_icon_size(rc->plugin);
+    gint base = size > icon_size ? size : icon_size;
+    if (base <= 0) base = 24;
+    gint target = (gint)(base * 0.75);
+    if (target < 16) target = 16;
+    if (target > 48) target = 48;
+    return target;
 }
 
 static void runcat_ensure_cache(RunCatPlugin *rc, gint target) {
@@ -71,16 +102,21 @@ static void runcat_ensure_cache(RunCatPlugin *rc, gint target) {
     rc->cached_size = target;
 }
 
+static void runcat_refresh_image(RunCatPlugin *rc) {
+    if (!rc->image || rc->cached_size <= 0) return;
+    GdkPixbuf *pix = rc->is_dark ? rc->cache_dark[rc->current_frame] : rc->cache_light[rc->current_frame];
+    if (!pix) pix = rc->is_dark ? rc->cache_dark[0] : rc->cache_light[0];
+    if (!pix) pix = rc->cache_dark[0] ? rc->cache_dark[0] : rc->cache_light[0];
+    if (pix) gtk_image_set_from_pixbuf(GTK_IMAGE(rc->image), pix);
+}
+
 static void runcat_load_frames(RunCatPlugin *rc) {
-    (void)rc->is_dark; // suppress unused warning, prefix used via frames arrays
     gchar *datadirs[] = {
         g_build_filename(g_get_user_data_dir(), "arch-run-cat", "cat", NULL),
         g_build_filename(DATADIR, "arch-run-cat", "cat", NULL),
-        g_build_filename("/usr/share/arch-run-cat/cat", NULL),
         NULL
     };
 
-    // try installed path first, then relative for dev
     gchar *base = NULL;
     for (int i = 0; datadirs[i]; i++) {
         gchar *test = g_build_filename(datadirs[i], "dark_cat_0.png", NULL);
@@ -91,39 +127,38 @@ static void runcat_load_frames(RunCatPlugin *rc) {
         }
         g_free(test);
     }
-    if (!base) {
-        // dev fallback: relative to plugin .so location not reliable, try /usr/share
-        base = g_strdup("/usr/share/arch-run-cat/cat");
-    }
 
-    for (int i = 0; i < TOTAL_FRAMES; i++) {
-        gchar *fname_dark = g_strdup_printf("dark_cat_%d.png", i);
-        gchar *fname_light = g_strdup_printf("light_cat_%d.png", i);
-        gchar *path_dark = g_build_filename(base, fname_dark, NULL);
-        gchar *path_light = g_build_filename(base, fname_light, NULL);
-        if (rc->frames_dark[i]) g_object_unref(rc->frames_dark[i]);
-        if (rc->frames_light[i]) g_object_unref(rc->frames_light[i]);
-        GError *err = NULL;
-        rc->frames_dark[i] = gdk_pixbuf_new_from_file(path_dark, &err);
-        if (err) { g_clear_error(&err); rc->frames_dark[i] = NULL; }
-        err = NULL;
-        rc->frames_light[i] = gdk_pixbuf_new_from_file(path_light, &err);
-        if (err) { g_clear_error(&err); rc->frames_light[i] = NULL; }
-        g_free(fname_dark); g_free(fname_light);
-        g_free(path_dark); g_free(path_light);
+    if (base) {
+        for (int i = 0; i < TOTAL_FRAMES; i++) {
+            gchar *fname_dark = g_strdup_printf("dark_cat_%d.png", i);
+            gchar *fname_light = g_strdup_printf("light_cat_%d.png", i);
+            gchar *path_dark = g_build_filename(base, fname_dark, NULL);
+            gchar *path_light = g_build_filename(base, fname_light, NULL);
+            if (rc->frames_dark[i]) g_object_unref(rc->frames_dark[i]);
+            if (rc->frames_light[i]) g_object_unref(rc->frames_light[i]);
+            GError *err = NULL;
+            rc->frames_dark[i] = gdk_pixbuf_new_from_file(path_dark, &err);
+            if (err) { g_clear_error(&err); rc->frames_dark[i] = NULL; }
+            rc->frames_light[i] = gdk_pixbuf_new_from_file(path_light, &err);
+            if (err) { g_clear_error(&err); rc->frames_light[i] = NULL; }
+            g_free(fname_dark); g_free(fname_light);
+            g_free(path_dark); g_free(path_light);
+        }
     }
 
     // fallback to relative resources/cat for dev build (when running from build dir)
     if (!rc->frames_dark[0]) {
         gchar *rel = g_build_filename("resources", "cat", NULL);
         if (g_file_test(rel, G_FILE_TEST_IS_DIR)) {
-            g_free(base);
-            base = g_strdup(rel);
             for (int i = 0; i < TOTAL_FRAMES; i++) {
-                gchar *p = g_build_filename(base, g_strdup_printf("dark_cat_%d.png", i), NULL);
+                gchar *fname = g_strdup_printf("dark_cat_%d.png", i);
+                gchar *p = g_build_filename(rel, fname, NULL);
+                g_free(fname);
                 if (!rc->frames_dark[i]) rc->frames_dark[i] = gdk_pixbuf_new_from_file(p, NULL);
                 g_free(p);
-                p = g_build_filename(base, g_strdup_printf("light_cat_%d.png", i), NULL);
+                fname = g_strdup_printf("light_cat_%d.png", i);
+                p = g_build_filename(rel, fname, NULL);
+                g_free(fname);
                 if (!rc->frames_light[i]) rc->frames_light[i] = gdk_pixbuf_new_from_file(p, NULL);
                 g_free(p);
             }
@@ -133,28 +168,46 @@ static void runcat_load_frames(RunCatPlugin *rc) {
 
     for (int i = 0; datadirs[i]; i++) g_free(datadirs[i]);
     g_free(base);
-    g_free(rc->resource_path);
-    rc->resource_path = NULL;
 }
 
 static void runcat_update_theme(RunCatPlugin *rc) {
+    gboolean dark = rc->is_dark;
     const gchar *env = g_getenv("RUN_CAT_THEME");
     if (env && *env) {
-        rc->is_dark = (g_ascii_strcasecmp(env, "dark") == 0);
-        return;
-    }
-    if (xfconf_init(NULL)) {
-        XfconfChannel *ch = xfconf_channel_get("xsettings");
-        gchar *theme = xfconf_channel_get_string(ch, "/Net/ThemeName", "Adwaita");
-        rc->is_dark = (theme && strstr(theme, "dark") != NULL) || (theme && strstr(theme, "Dark") != NULL);
+        dark = (g_ascii_strcasecmp(env, "dark") == 0);
+    } else if (rc->channel) {
+        gchar *theme = xfconf_channel_get_string(rc->channel, "/Net/ThemeName", "Adwaita");
+        dark = theme && (strstr(theme, "dark") != NULL || strstr(theme, "Dark") != NULL);
         g_free(theme);
-    } else {
-        GtkSettings *s = gtk_settings_get_default();
+    } else if (rc->settings) {
         gchar *name = NULL;
-        if (s) g_object_get(s, "gtk-theme-name", &name, NULL);
-        rc->is_dark = name && (strstr(name, "dark") || strstr(name, "Dark"));
+        g_object_get(rc->settings, "gtk-theme-name", &name, NULL);
+        dark = name && (strstr(name, "dark") != NULL || strstr(name, "Dark") != NULL);
         g_free(name);
     }
+    if (dark != rc->is_dark) {
+        rc->is_dark = dark;
+        runcat_refresh_image(rc);
+    }
+}
+
+static void runcat_settings_theme_changed(GObject *settings, GParamSpec *pspec, gpointer data) {
+    (void)settings;
+    (void)pspec;
+    runcat_update_theme(data);
+}
+
+static void runcat_init_theme(RunCatPlugin *rc) {
+    rc->xfconf_ready = xfconf_init(NULL);
+    if (rc->xfconf_ready)
+        rc->channel = xfconf_channel_get("xsettings");
+    GtkSettings *settings = gtk_settings_get_default();
+    if (settings) {
+        rc->settings = settings;
+        rc->settings_handler_id = g_signal_connect(settings, "notify::gtk-theme-name",
+                                                   G_CALLBACK(runcat_settings_theme_changed), rc);
+    }
+    runcat_update_theme(rc);
 }
 
 static gboolean runcat_update_cpu(gpointer data) {
@@ -179,7 +232,6 @@ static gboolean runcat_update_cpu(gpointer data) {
             if (cpu < 0) cpu = 0;
             if (cpu > 100) cpu = 100;
             rc->cpu_usage = cpu;
-            runcat_update_tooltip(rc);
             if (rc->label) {
                 gchar *txt = g_strdup_printf(" %d%%", cpu);
                 gtk_label_set_text(GTK_LABEL(rc->label), txt);
@@ -200,36 +252,7 @@ static gboolean runcat_update_cpu(gpointer data) {
     return G_SOURCE_CONTINUE;
 }
 
-static void runcat_update_gpu(RunCatPlugin *rc) {
-    gchar *out = NULL;
-    gchar *err = NULL;
-    gint status = 0;
-    GError *gerr = NULL;
-    if (g_spawn_command_line_sync("nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits",
-                                   &out, &err, &status, &gerr)) {
-        g_free(err);
-        if (status == 0 && out && *out) {
-            int usage = 0;
-            guint64 used = 0;
-            guint64 total = 0;
-            if (sscanf(out, "%d, %lu, %lu", &usage, &used, &total) == 3) {
-                rc->gpu_usage = usage;
-                rc->gpu_mem_used = used;
-                rc->gpu_mem_total = total;
-                g_free(out);
-                return;
-            }
-        }
-        g_free(out);
-        rc->gpu_usage = -1;
-        rc->gpu_mem_used = 0;
-        rc->gpu_mem_total = 0;
-        return;
-    }
-    g_clear_error(&gerr);
-    g_free(err);
-    g_free(out);
-
+static void runcat_update_gpu_amd(RunCatPlugin *rc) {
     // AMD fallback: /sys/class/drm/card*/device/gpu_busy_percent (0-100)
     const gchar *base = "/sys/class/drm";
     GDir *dir = g_dir_open(base, 0, NULL);
@@ -244,17 +267,14 @@ static void runcat_update_gpu(RunCatPlugin *rc) {
             if (!f)
                 continue;
             int pct = -1;
-            if (fscanf(f, "%d", &pct) == 1) {
-                fclose(f);
-                if (pct >= 0 && pct <= 100) {
-                    rc->gpu_usage = pct;
-                    rc->gpu_mem_used = 0;
-                    rc->gpu_mem_total = 0;
-                    g_dir_close(dir);
-                    return;
-                }
-            } else {
-                fclose(f);
+            gint parsed = fscanf(f, "%d", &pct);
+            fclose(f);
+            if (parsed == 1 && pct >= 0 && pct <= 100) {
+                rc->gpu_usage = pct;
+                rc->gpu_mem_used = 0;
+                rc->gpu_mem_total = 0;
+                g_dir_close(dir);
+                return;
             }
         }
         g_dir_close(dir);
@@ -264,6 +284,91 @@ static void runcat_update_gpu(RunCatPlugin *rc) {
     rc->gpu_usage = -1;
     rc->gpu_mem_used = 0;
     rc->gpu_mem_total = 0;
+}
+
+static gboolean runcat_parse_nvidia(const gchar *out, gint *usage, guint64 *used, guint64 *total) {
+    if (!out) return FALSE;
+    gchar **lines = g_strsplit(out, "\n", -1);
+    gint count = 0;
+    gint64 usage_sum = 0;
+    guint64 used_sum = 0;
+    guint64 total_sum = 0;
+    for (gchar **line = lines; line && *line; line++) {
+        gchar *trimmed = g_strstrip(*line);
+        if (*trimmed == '\0') continue;
+        gint u = 0;
+        uint64_t m_used = 0;
+        uint64_t m_total = 0;
+        if (sscanf(trimmed, "%d , %" SCNu64 " , %" SCNu64, &u, &m_used, &m_total) != 3)
+            continue;
+        if (u < 0 || u > 100)
+            continue;
+        usage_sum += u;
+        used_sum += m_used;
+        total_sum += m_total;
+        count++;
+    }
+    g_strfreev(lines);
+    if (count == 0) return FALSE;
+    *usage = (gint)(usage_sum / count);
+    *used = used_sum;
+    *total = total_sum;
+    return TRUE;
+}
+
+static void runcat_gpu_query_done(GObject *source, GAsyncResult *res, gpointer data) {
+    RunCatPlugin *rc = data;
+    GError *err = NULL;
+    gchar *out = NULL;
+    gchar *errout = NULL;
+    gboolean ok = g_subprocess_communicate_utf8_finish(G_SUBPROCESS(source), res, &out, &errout, &err);
+    if (!ok) g_clear_error(&err);
+    g_free(errout);
+
+    rc->gpu_query_pending = FALSE;
+    if (rc->gpu_cancel) {
+        g_object_unref(rc->gpu_cancel);
+        rc->gpu_cancel = NULL;
+    }
+
+    if (!rc->freed) {
+        gint usage = 0;
+        guint64 used = 0, total = 0;
+        if (ok && runcat_parse_nvidia(out, &usage, &used, &total)) {
+            rc->gpu_usage = usage;
+            rc->gpu_mem_used = used;
+            rc->gpu_mem_total = total;
+        } else {
+            runcat_update_gpu_amd(rc);
+        }
+        runcat_update_tooltip(rc);
+    }
+
+    g_free(out);
+    runcat_unref(rc);
+}
+
+static void runcat_update_gpu(RunCatPlugin *rc) {
+    if (rc->gpu_query_pending) return;
+
+    GError *err = NULL;
+    GSubprocess *proc = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE,
+                                         &err,
+                                         "nvidia-smi",
+                                         "--query-gpu=utilization.gpu,memory.used,memory.total",
+                                         "--format=csv,noheader,nounits",
+                                         NULL);
+    if (!proc) {
+        g_clear_error(&err);
+        runcat_update_gpu_amd(rc);
+        return;
+    }
+
+    rc->gpu_query_pending = TRUE;
+    rc->gpu_cancel = g_cancellable_new();
+    g_subprocess_communicate_utf8_async(proc, NULL, rc->gpu_cancel,
+                                        runcat_gpu_query_done, runcat_ref(rc));
+    g_object_unref(proc);
 }
 
 static void runcat_update_memory(RunCatPlugin *rc) {
@@ -295,6 +400,7 @@ static void runcat_update_disk(RunCatPlugin *rc) {
 }
 
 static void runcat_update_tooltip(RunCatPlugin *rc) {
+    if (!rc->ebox) return;
     gchar *tip;
     if (rc->gpu_usage >= 0 && rc->gpu_mem_total > 0)
         tip = g_strdup_printf("CPU Usage: %d%%\nGPU Usage: %d%% (%" G_GUINT64_FORMAT "/%" G_GUINT64_FORMAT " MB)\nMemory: %.1f/%.1f GB\nDisk: %d%%",
@@ -317,6 +423,7 @@ static gboolean runcat_update_stats(gpointer data) {
     runcat_update_gpu(rc);
     runcat_update_memory(rc);
     runcat_update_disk(rc);
+    runcat_update_theme(rc);
     runcat_update_tooltip(rc);
     return G_SOURCE_CONTINUE;
 }
@@ -325,56 +432,67 @@ static gboolean runcat_update_animation(gpointer data) {
     RunCatPlugin *rc = data;
     rc->current_frame = (rc->current_frame + 1) % TOTAL_FRAMES;
     gint size = xfce_panel_plugin_get_size(rc->plugin);
-    gint icon_size = xfce_panel_plugin_get_icon_size(rc->plugin);
-    gint target = (gint)((size > icon_size ? size : icon_size) * 0.75);
-    if (target < 16) target = 16;
-    if (target > 48) target = 48;
-    runcat_ensure_cache(rc, target);
-    GdkPixbuf *pix = rc->is_dark ? rc->cache_dark[rc->current_frame] : rc->cache_light[rc->current_frame];
-    if (!pix) pix = rc->cache_dark[0] ? rc->cache_dark[0] : rc->cache_light[0];
-    if (pix) {
-        gtk_image_set_from_pixbuf(GTK_IMAGE(rc->image), pix);
-    }
+    runcat_ensure_cache(rc, runcat_target_size(rc, size));
+    runcat_refresh_image(rc);
     return G_SOURCE_CONTINUE;
 }
 
 static gboolean runcat_size_changed(XfcePanelPlugin *plugin, gint size, gpointer data) {
+    (void)plugin;
     RunCatPlugin *rc = data;
-    gint icon_size = xfce_panel_plugin_get_icon_size(plugin);
-    gint target = (gint)((size > icon_size ? size : icon_size) * 0.75);
-    if (target < 16) target = 16;
-    if (target > 48) target = 48;
-    runcat_ensure_cache(rc, target);
-    GdkPixbuf *pix = rc->is_dark ? rc->cache_dark[rc->current_frame] : rc->cache_light[rc->current_frame];
-    if (!pix) pix = rc->cache_dark[0] ? rc->cache_dark[0] : rc->cache_light[0];
-    if (pix) gtk_image_set_from_pixbuf(GTK_IMAGE(rc->image), pix);
+    runcat_ensure_cache(rc, runcat_target_size(rc, size));
+    runcat_refresh_image(rc);
     return TRUE;
 }
 
 static void runcat_orientation_changed(XfcePanelPlugin *plugin, GtkOrientation orientation, gpointer data) {
+    (void)plugin;
     RunCatPlugin *rc = data;
     gtk_orientable_set_orientation(GTK_ORIENTABLE(rc->box), orientation);
 }
 
+static void runcat_about(XfcePanelPlugin *plugin, gpointer data) {
+    (void)data;
+    GtkWidget *dialog = gtk_about_dialog_new();
+    GtkWidget *toplevel = gtk_widget_get_toplevel(GTK_WIDGET(plugin));
+    if (toplevel && GTK_IS_WINDOW(toplevel))
+        gtk_window_set_transient_for(GTK_WINDOW(dialog), GTK_WINDOW(toplevel));
+    gtk_window_set_modal(GTK_WINDOW(dialog), TRUE);
+    gtk_about_dialog_set_program_name(GTK_ABOUT_DIALOG(dialog), "Run Cat");
+    gtk_about_dialog_set_version(GTK_ABOUT_DIALOG(dialog), PACKAGE_VERSION);
+    gtk_about_dialog_set_comments(GTK_ABOUT_DIALOG(dialog), "Animated cat following CPU usage");
+    gtk_about_dialog_set_license_type(GTK_ABOUT_DIALOG(dialog), GTK_LICENSE_MIT_X11);
+    gtk_about_dialog_set_website(GTK_ABOUT_DIALOG(dialog), "https://github.com/nellowint/arch-run-cat");
+    g_signal_connect_swapped(dialog, "response", G_CALLBACK(gtk_widget_destroy), dialog);
+    gtk_widget_show(dialog);
+}
+
 static void runcat_free(XfcePanelPlugin *plugin, gpointer data) {
+    (void)plugin;
     RunCatPlugin *rc = data;
-    if (rc->anim_timeout_id) g_source_remove(rc->anim_timeout_id);
-    if (rc->cpu_timeout_id) g_source_remove(rc->cpu_timeout_id);
-    if (rc->stats_timeout_id) g_source_remove(rc->stats_timeout_id);
-    for (int i = 0; i < TOTAL_FRAMES; i++) {
-        if (rc->frames_dark[i]) g_object_unref(rc->frames_dark[i]);
-        if (rc->frames_light[i]) g_object_unref(rc->frames_light[i]);
-        if (rc->cache_dark[i]) g_object_unref(rc->cache_dark[i]);
-        if (rc->cache_light[i]) g_object_unref(rc->cache_light[i]);
+    rc->freed = TRUE;
+    if (rc->anim_timeout_id) { g_source_remove(rc->anim_timeout_id); rc->anim_timeout_id = 0; }
+    if (rc->cpu_timeout_id) { g_source_remove(rc->cpu_timeout_id); rc->cpu_timeout_id = 0; }
+    if (rc->stats_timeout_id) { g_source_remove(rc->stats_timeout_id); rc->stats_timeout_id = 0; }
+    if (rc->settings && rc->settings_handler_id) {
+        g_signal_handler_disconnect(rc->settings, rc->settings_handler_id);
+        rc->settings_handler_id = 0;
     }
-    g_free(rc->resource_path);
-    g_free(rc);
+    if (rc->gpu_cancel)
+        g_cancellable_cancel(rc->gpu_cancel);
+    if (rc->xfconf_ready) {
+        xfconf_shutdown();
+        rc->xfconf_ready = FALSE;
+        rc->channel = NULL;
+    }
+    runcat_unref(rc);
 }
 
 static void runcat_construct(XfcePanelPlugin *plugin) {
     RunCatPlugin *rc = g_new0(RunCatPlugin, 1);
     rc->plugin = plugin;
-    rc->current_frame = TOTAL_FRAMES - 1;
+    rc->ref_count = 1;
+    rc->current_frame = 0;
     rc->cpu_usage = 0;
     rc->gpu_usage = -1;
     rc->gpu_mem_used = 0;
@@ -386,7 +504,7 @@ static void runcat_construct(XfcePanelPlugin *plugin) {
     rc->cached_size = -1;
     rc->last_delay = -1;
 
-    runcat_update_theme(rc);
+    runcat_init_theme(rc);
     runcat_load_frames(rc);
 
     rc->ebox = gtk_event_box_new();
@@ -410,16 +528,14 @@ static void runcat_construct(XfcePanelPlugin *plugin) {
 
     // initial frame: show 0 without extra increment
     rc->current_frame = 0;
-    {
-        gint size = xfce_panel_plugin_get_size(plugin);
-        gint icon_size = xfce_panel_plugin_get_icon_size(plugin);
-        gint target = icon_size > 0 ? icon_size : (size > 0 ? size : 24);
-        if (target < 16) target = 16;
-        if (target > 48) target = 48;
-        runcat_ensure_cache(rc, target);
-        GdkPixbuf *pix = rc->is_dark ? rc->cache_dark[0] : rc->cache_light[0];
-        if (pix) gtk_image_set_from_pixbuf(GTK_IMAGE(rc->image), pix);
-    }
+    gint size = xfce_panel_plugin_get_size(plugin);
+    runcat_ensure_cache(rc, runcat_target_size(rc, size));
+    runcat_refresh_image(rc);
+
+    g_signal_connect(plugin, "size-changed", G_CALLBACK(runcat_size_changed), rc);
+    g_signal_connect(plugin, "orientation-changed", G_CALLBACK(runcat_orientation_changed), rc);
+    g_signal_connect(plugin, "free-data", G_CALLBACK(runcat_free), rc);
+    g_signal_connect(plugin, "about", G_CALLBACK(runcat_about), rc);
 
     // timers: animation 50-100ms, cpu poll 1s, stats poll 2s
     gint delay = runcat_get_cpu_delay(rc);
@@ -430,10 +546,6 @@ static void runcat_construct(XfcePanelPlugin *plugin) {
     // poll immediately for initial cpu and stats
     runcat_update_cpu(rc);
     runcat_update_stats(rc);
-
-    g_signal_connect(plugin, "size-changed", G_CALLBACK(runcat_size_changed), rc);
-    g_signal_connect(plugin, "orientation-changed", G_CALLBACK(runcat_orientation_changed), rc);
-    g_signal_connect(plugin, "free-data", G_CALLBACK(runcat_free), rc);
 
     xfce_panel_plugin_menu_show_about(plugin);
 }
